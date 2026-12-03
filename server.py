@@ -35,6 +35,14 @@ def build_server(
     atexit.register(bridge.close_sessions)
 
     server = MCPServer(name="gemini-local-workspace", version=__version__)
+    server.monitor.set_status_provider(
+        lambda: {
+            "active_workspace": str(workspace.active_workspace)
+            if workspace.active_workspace
+            else None,
+            "allowed_roots": [str(r) for r in workspace.allowed_roots],
+        }
+    )
 
     # --- Workspace Management ---
     def handle_set_workspace(path: str) -> dict[str, Any]:

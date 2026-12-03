@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hmac
 import json
+import queue
 import sys
 import traceback
 import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
+
+from .dashboard_html import DASHBOARD_HTML
+from .monitor import ActivityMonitor, format_sse
 
 SUPPORTED_PROTOCOL_VERSION = "2025-03-26"
 
@@ -25,9 +29,15 @@ class ToolDef:
 class MCPServer:
     """Lightweight, standards-compliant MCP server (stdio + Streamable HTTP)."""
 
-    def __init__(self, name: str, version: str = "1.0.0") -> None:
+    def __init__(
+        self,
+        name: str,
+        version: str = "1.0.0",
+        monitor: ActivityMonitor | None = None,
+    ) -> None:
         self.name = name
         self.version = version
+        self.monitor = monitor or ActivityMonitor()
         self._tools: dict[str, ToolDef] = {}
         self._resource_lister: Callable[[], list[dict[str, Any]]] | None = None
         self._resource_reader: Callable[[str], str] | None = None
@@ -106,8 +116,10 @@ class MCPServer:
                 if tool_name not in self._tools:
                     return self._error(req_id, -32602, f"Unknown tool: '{tool_name}'")
                 tool = self._tools[tool_name]
+                ev_id, start_mono = self.monitor.start_tool(tool_name, arguments)
                 try:
                     output = tool.handler(**arguments)
+                    self.monitor.finish_tool(ev_id, start_mono, output=output)
                     text = (
                         output
                         if isinstance(output, str)
@@ -121,6 +133,7 @@ class MCPServer:
                         },
                     )
                 except Exception as exc:
+                    self.monitor.finish_tool(ev_id, start_mono, error=str(exc))
                     return self._result(
                         req_id,
                         {
@@ -214,7 +227,37 @@ class MCPServer:
 
         class MCPHTTPHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            timeout = 30
+            timeout = 120
+
+            def handle_one_request(self) -> None:
+                """Silently close idle HTTP/1.1 keep-alive connections without logging fake timeouts."""
+                try:
+                    self.raw_requestline = self.rfile.readline(65537)
+                    if len(self.raw_requestline) > 65536:
+                        self.requestline = ""
+                        self.request_version = ""
+                        self.command = ""
+                        self.send_error(414)
+                        return
+                    if not self.raw_requestline:
+                        self.close_connection = True
+                        return
+                    if not self.parse_request():
+                        return
+                    mname = "do_" + self.command
+                    if not hasattr(self, mname):
+                        self.send_error(501, f"Unsupported method ({self.command!r})")
+                        return
+                    method = getattr(self, mname)
+                    method()
+                    self.wfile.flush()
+                except TimeoutError:
+                    # Normal idle keep-alive expiration from tunnel/proxy; close quietly.
+                    self.close_connection = True
+                    return
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                    self.close_connection = True
+                    return
 
             def log_message(self, fmt: str, *args: Any) -> None:
                 sys.stderr.write(f"[{mcp_server.name} HTTP] {fmt % args}\n")
@@ -324,8 +367,71 @@ class MCPServer:
                     return
                 self._send_empty(404)
 
+            def _is_local_request(self) -> bool:
+                """Allow dashboard/monitor endpoints ONLY from direct localhost (block tunnel proxies)."""
+                client_ip = (self.client_address[0] if self.client_address else "")
+                if client_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                    return False
+                for proxy_hdr in ("X-Forwarded-For", "Forwarded", "CF-Connecting-IP", "X-Real-IP"):
+                    if self.headers.get(proxy_hdr):
+                        return False
+                return True
+
+            def _send_html(self, status: int, html: str) -> None:
+                data = html.encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self._safe_write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+            def _stream_sse_events(self) -> None:
+                sub_q = mcp_server.monitor.subscribe()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    self._safe_write(b": connected\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            item = sub_q.get(timeout=15)
+                            self.wfile.write(format_sse(item))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    mcp_server.monitor.unsubscribe(sub_q)
+
             def do_GET(self) -> None:
                 clean_path = self.path.split("?", 1)[0]
+                if clean_path in ("/dashboard", "/dashboard/"):
+                    if not self._is_local_request():
+                        self._send_json(403, {"error": "Dashboard is only accessible from localhost."})
+                        return
+                    self._send_html(200, DASHBOARD_HTML)
+                    return
+                if clean_path == "/api/events":
+                    if not self._is_local_request():
+                        self._send_json(403, {"error": "Monitor API is only accessible from localhost."})
+                        return
+                    self._send_json(200, mcp_server.monitor.snapshot())
+                    return
+                if clean_path == "/api/events/stream":
+                    if not self._is_local_request():
+                        self._send_json(403, {"error": "Monitor stream is only accessible from localhost."})
+                        return
+                    self._stream_sse_events()
+                    return
                 if clean_path == "/health":
                     self._send_json(
                         200,
@@ -365,6 +471,13 @@ class MCPServer:
 
             def do_POST(self) -> None:
                 clean_path = self.path.split("?", 1)[0]
+                if clean_path == "/api/events/clear":
+                    if not self._is_local_request():
+                        self._send_json(403, {"error": "Monitor API is only accessible from localhost."})
+                        return
+                    mcp_server.monitor.clear()
+                    self._send_json(200, {"cleared": True})
+                    return
                 if clean_path not in mcp_paths:
                     self._send_json(404, {"error": "Use POST /mcp"})
                     return
@@ -416,6 +529,7 @@ class MCPServer:
                 self._send_json(200, resp, headers=extra_headers)
 
         httpd = ThreadingHTTPServer((host, port), MCPHTTPHandler)
+        httpd.daemon_threads = True
         endpoint_hint = (
             f"http://{host}:{port}/mcp/<auth-token> (or /mcp with Authorization: Bearer)"
             if expected_token
@@ -423,6 +537,7 @@ class MCPServer:
         )
         sys.stderr.write(
             f"[{self.name}] Streamable HTTP MCP server listening on {endpoint_hint}\n"
+            f"[{self.name}] Local Activity Dashboard: http://{host}:{port}/dashboard\n"
         )
         sys.stderr.flush()
         try:

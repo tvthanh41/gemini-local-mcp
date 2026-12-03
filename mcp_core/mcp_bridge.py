@@ -331,7 +331,11 @@ class MCPBridgeManager:
             server_name, command, args, cwd, env, workspace_path
         )
         session = self._get_or_create_session(key, cmd, arg_list, run_cwd, merged_env)
-        result = session.send_request("tools/list", {})
+        try:
+            result = session.send_request("tools/list", {})
+        except DownstreamMCPError:
+            self.close_sessions(key)
+            raise
         return {
             "session_key": key,
             "tools": (result or {}).get("tools", []),
@@ -352,11 +356,15 @@ class MCPBridgeManager:
             server_name, command, args, cwd, env, workspace_path
         )
         session = self._get_or_create_session(key, cmd, arg_list, run_cwd, merged_env)
-        result = session.send_request(
-            "tools/call",
-            {"name": tool_name, "arguments": arguments or {}},
-            timeout=120.0,
-        )
+        try:
+            result = session.send_request(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments or {}},
+                timeout=120.0,
+            )
+        except DownstreamMCPError:
+            self.close_sessions(key)
+            raise
         return {
             "session_key": key,
             "tool_name": tool_name,

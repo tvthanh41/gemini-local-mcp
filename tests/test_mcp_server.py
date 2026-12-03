@@ -376,6 +376,27 @@ class TestGeminiLocalMCP(unittest.TestCase):
             p2 = json.loads(r2.read().decode("utf-8"))
             self.assertEqual(r2.status, 200)
             self.assertEqual(p2["id"], 11)
+
+            # 5. Local /dashboard and /api/events return 200, while proxied (X-Forwarded-For) returns 403
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/dashboard", timeout=5) as d_resp:
+                self.assertEqual(d_resp.status, 200)
+                self.assertIn("Activity Monitor", d_resp.read().decode("utf-8"))
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as e_resp:
+                self.assertEqual(e_resp.status, 200)
+                ev_data = json.loads(e_resp.read().decode("utf-8"))
+                self.assertIn("events", ev_data)
+                self.assertIn("counts", ev_data)
+
+            proxied_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/dashboard",
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as p_ctx:
+                urllib.request.urlopen(proxied_req, timeout=5)
+            self.assertEqual(p_ctx.exception.code, 403)
+            p_ctx.exception.close()
+
             conn.close()
         finally:
             _close_proc(proc)

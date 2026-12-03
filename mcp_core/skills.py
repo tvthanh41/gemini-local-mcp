@@ -121,12 +121,20 @@ class SkillManager:
         for scope, base_dir in roots:
             if not base_dir.exists() or not base_dir.is_dir():
                 continue
-            for skill_md in sorted(base_dir.rglob("SKILL.md")):
-                resolved = skill_md.resolve()
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                found.append((scope, resolved))
+            base_depth = len(base_dir.parts)
+            for root_str, dirs, filenames in os.walk(base_dir):
+                cur = Path(root_str)
+                dirs[:] = [
+                    d
+                    for d in sorted(dirs)
+                    if d not in (".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build")
+                    and (len(cur.parts) - base_depth) < 3
+                ]
+                if "SKILL.md" in filenames:
+                    resolved = (cur / "SKILL.md").resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        found.append((scope, resolved))
         return found
 
     def discover_skills(
@@ -264,6 +272,7 @@ class SkillManager:
         env = os.environ.copy()
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
         if env_overrides:
             env.update({str(k): str(v) for k, v in env_overrides.items()})
 
@@ -295,6 +304,7 @@ class SkillManager:
                 shell=use_shell,
                 cwd=str(run_dir),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -382,10 +392,12 @@ class SkillManager:
         env = os.environ.copy()
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
         proc = subprocess.run(
             cmd_list,
             cwd=str(ws),
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
