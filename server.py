@@ -5,7 +5,7 @@ Run in stdio mode (default, recommended for Gemini CLI):
     python3 server.py
 
 Run in Streamable HTTP mode:
-    python3 server.py --transport http --host 127.0.0.1 --port 8765
+    python3 server.py --transport http --host 127.0.0.1 --port 8765 --auth-token my-secret
 """
 
 from __future__ import annotations
@@ -94,7 +94,7 @@ def build_server(
 
     server.register_tool(
         name="get_workspace",
-        description="Get the currently active workspace directory, allowed roots, discovered skills, and project MCP servers.",
+        description="Get the currently active workspace directory, allowed roots, agent instructions, discovered skills, and project MCP servers.",
         input_schema={"type": "object", "properties": {}},
         handler=handle_get_workspace,
     )
@@ -199,7 +199,7 @@ def build_server(
 
     server.register_tool(
         name="edit_file",
-        description="Edit an existing source file via exact search-and-replace and return a unified diff.",
+        description="Edit an existing source file via exact search-and-replace while preserving line endings (CRLF/LF), returning a unified diff.",
         input_schema={
             "type": "object",
             "properties": {
@@ -225,6 +225,36 @@ def build_server(
             "required": ["path", "old_text", "new_text"],
         },
         handler=workspace.edit_file,
+    )
+
+    server.register_tool(
+        name="multi_edit_file",
+        description="Apply multiple sequential exact search-and-replace edits to a single file atomically while preserving line endings (CRLF/LF).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Path to the file to edit."},
+                "edits": {
+                    "type": "array",
+                    "description": "Ordered list of {old_text, new_text, replace_all?} edits.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "replace_all": {"type": "boolean", "default": False},
+                        },
+                        "required": ["old_text", "new_text"],
+                    },
+                },
+                "workspace_path": {
+                    "type": "string",
+                    "description": "Optional workspace directory override.",
+                },
+            },
+            "required": ["path", "edits"],
+        },
+        handler=workspace.multi_edit_file,
     )
 
     server.register_tool(
@@ -352,8 +382,8 @@ def build_server(
     server.register_tool(
         name="run_terminal_command",
         description=(
-            "Run a shell command inside the workspace directory. Use this as a fallback to run "
-            "skill CLIs (codegraph, rea), tests, linters, git commands, or build scripts."
+            "Run a shell command inside the workspace directory with UTF-8 output. "
+            "Supports shell selection ('auto', 'cmd', 'powershell', 'bash') for git, tests, linters, or skill CLIs."
         ),
         input_schema={
             "type": "object",
@@ -362,6 +392,12 @@ def build_server(
                 "cwd": {
                     "type": "string",
                     "description": "Optional relative working directory inside the workspace.",
+                },
+                "shell": {
+                    "type": "string",
+                    "enum": ["auto", "cmd", "powershell", "bash"],
+                    "description": "Shell runtime to use (default: 'auto').",
+                    "default": "auto",
                 },
                 "timeout_seconds": {
                     "type": "integer",
@@ -487,7 +523,7 @@ def build_server(
         handler=bridge.close_sessions,
     )
 
-    # --- Expose discovered SKILL.md files as MCP Resources ---
+    # --- Expose discovered AGENTS.md and SKILL.md files as MCP Resources ---
     def list_skill_resources() -> list[dict[str, Any]]:
         if workspace.active_workspace is None:
             return []
@@ -551,6 +587,11 @@ def parse_args() -> argparse.Namespace:
         help="Port for Streamable HTTP mode (default: 8765).",
     )
     parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("MCP_AUTH_TOKEN", ""),
+        help="Optional secret token for HTTP mode (allows /mcp/<token> or Authorization: Bearer <token>).",
+    )
+    parser.add_argument(
         "--workspace",
         default=os.environ.get("MCP_DEFAULT_WORKSPACE"),
         help="Optional default workspace directory to activate on startup.",
@@ -571,7 +612,11 @@ def main() -> None:
         allowed_roots=allowed or None,
     )
     if args.transport == "http":
-        server.run_http(host=args.host, port=args.port)
+        server.run_http(
+            host=args.host,
+            port=args.port,
+            auth_token=args.auth_token or None,
+        )
     else:
         server.run_stdio()
 

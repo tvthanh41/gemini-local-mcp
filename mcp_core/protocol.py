@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import sys
 import traceback
@@ -170,6 +171,13 @@ class MCPServer:
 
     def run_stdio(self) -> None:
         """Run the MCP server over newline-delimited JSON-RPC on stdin/stdout."""
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
         sys.stderr.write(f"[{self.name}] Starting stdio MCP server v{self.version}\n")
         sys.stderr.flush()
         for raw_line in sys.stdin:
@@ -189,14 +197,24 @@ class MCPServer:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
 
-    def run_http(self, host: str = "127.0.0.1", port: int = 8765) -> None:
+    def run_http(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+    ) -> None:
         """Run the MCP server over Streamable HTTP (POST /mcp or /, GET /health)."""
         mcp_server = self
         active_sessions: set[str] = set()
+        expected_token = (auth_token or "").strip() or None
         mcp_paths = {"/mcp", "/mcp/", "/"}
+        if expected_token:
+            mcp_paths.add(f"/mcp/{expected_token}")
+            mcp_paths.add(f"/mcp/{expected_token}/")
 
         class MCPHTTPHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = 30
 
             def log_message(self, fmt: str, *args: Any) -> None:
                 sys.stderr.write(f"[{mcp_server.name} HTTP] {fmt % args}\n")
@@ -213,6 +231,20 @@ class MCPServer:
                 )
                 self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
+            def _is_authorized(self, clean_path: str) -> bool:
+                if not expected_token:
+                    return True
+                # Allow secret path /mcp/<token> (convenient for Gemini Web URL box)
+                if clean_path.rstrip("/") == f"/mcp/{expected_token}":
+                    return True
+                # Or standard Authorization: Bearer <token>
+                auth_header = self.headers.get("Authorization") or ""
+                if auth_header.lower().startswith("bearer "):
+                    provided = auth_header[7:].strip()
+                    if hmac.compare_digest(provided, expected_token):
+                        return True
+                return False
+
             def _read_request_body(self) -> bytes:
                 """Read HTTP request body supporting both Content-Length and Transfer-Encoding: chunked."""
                 te = (self.headers.get("Transfer-Encoding") or "").lower()
@@ -227,53 +259,70 @@ class MCPServer:
                             continue
                         chunk_size = int(size_str, 16)
                         if chunk_size == 0:
-                            # Consume trailing headers / CRLF after the 0-length terminator.
                             while True:
                                 trailer = self.rfile.readline()
                                 if not trailer or trailer in (b"\r\n", b"\n"):
                                     break
                             break
                         chunks.append(self.rfile.read(chunk_size))
-                        # Consume CRLF following chunk data.
                         self.rfile.readline()
                     return b"".join(chunks)
 
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 return self.rfile.read(length) if length > 0 else b""
 
+            def _safe_write(self, data: bytes) -> None:
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
             def _send_json(
                 self, status: int, body: Any, headers: dict[str, str] | None = None
             ) -> None:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self._send_cors_headers()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                if headers:
-                    for k, v in headers.items():
-                        self.send_header(k, v)
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(data)))
+                    if headers:
+                        for k, v in headers.items():
+                            self.send_header(k, v)
+                    self.end_headers()
+                    self._safe_write(data)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+
+            def _send_empty(
+                self, status: int, headers: dict[str, str] | None = None
+            ) -> None:
+                try:
+                    self.send_response(status)
+                    self._send_cors_headers()
+                    self.send_header("Content-Length", "0")
+                    if headers:
+                        for k, v in headers.items():
+                            self.send_header(k, v)
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
 
             def do_OPTIONS(self) -> None:
-                self.send_response(204)
-                self._send_cors_headers()
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                self._send_empty(204)
 
             def do_HEAD(self) -> None:
                 clean_path = self.path.split("?", 1)[0]
-                if clean_path == "/health" or clean_path in mcp_paths:
-                    self.send_response(200)
-                    self._send_cors_headers()
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                if clean_path == "/health":
+                    self._send_empty(200, {"Content-Type": "application/json; charset=utf-8"})
                     return
-                self.send_response(404)
-                self._send_cors_headers()
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                if clean_path in mcp_paths:
+                    if not self._is_authorized(clean_path):
+                        self._send_empty(401)
+                        return
+                    self._send_empty(200, {"Content-Type": "application/json; charset=utf-8"})
+                    return
+                self._send_empty(404)
 
             def do_GET(self) -> None:
                 clean_path = self.path.split("?", 1)[0]
@@ -285,11 +334,14 @@ class MCPServer:
                             "server": mcp_server.name,
                             "version": mcp_server.version,
                             "transport": "streamable-http",
+                            "auth_enabled": bool(expected_token),
                         },
                     )
                     return
-                # Per MCP Streamable HTTP spec: return 405 if server does not offer a GET SSE stream.
                 if clean_path in mcp_paths:
+                    if not self._is_authorized(clean_path):
+                        self._send_json(401, {"error": "Unauthorized"})
+                        return
                     self._send_json(
                         405,
                         {"error": "Method Not Allowed. Use POST for MCP JSON-RPC requests."},
@@ -301,13 +353,13 @@ class MCPServer:
             def do_DELETE(self) -> None:
                 clean_path = self.path.split("?", 1)[0]
                 if clean_path in mcp_paths:
+                    if not self._is_authorized(clean_path):
+                        self._send_json(401, {"error": "Unauthorized"})
+                        return
                     sid = self.headers.get("Mcp-Session-Id")
                     if sid:
                         active_sessions.discard(sid)
-                    self.send_response(204)
-                    self._send_cors_headers()
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self._send_empty(204)
                     return
                 self._send_json(404, {"error": "Not found"})
 
@@ -315,6 +367,9 @@ class MCPServer:
                 clean_path = self.path.split("?", 1)[0]
                 if clean_path not in mcp_paths:
                     self._send_json(404, {"error": "Use POST /mcp"})
+                    return
+                if not self._is_authorized(clean_path):
+                    self._send_json(401, {"error": "Unauthorized"})
                     return
                 try:
                     raw = self._read_request_body().decode("utf-8")
@@ -328,7 +383,6 @@ class MCPServer:
                 extra_headers: dict[str, str] = {}
                 sid = self.headers.get("Mcp-Session-Id")
 
-                # Support both single JSON-RPC object and JSON-RPC batch arrays.
                 if isinstance(payload, list):
                     responses = []
                     for item in payload:
@@ -340,18 +394,14 @@ class MCPServer:
                         if r is not None:
                             responses.append(r)
                     if not responses:
-                        self.send_response(202)
-                        self._send_cors_headers()
-                        self.send_header("Content-Length", "0")
-                        for k, v in extra_headers.items():
-                            self.send_header(k, v)
-                        self.end_headers()
+                        self._send_empty(202, headers=extra_headers)
                         return
                     self._send_json(200, responses, headers=extra_headers)
                     return
 
                 method = payload.get("method") if isinstance(payload, dict) else None
-                sys.stderr.write(f"[{mcp_server.name} HTTP] MCP method={method} path={clean_path}\n")
+                log_path = "/mcp/<token>" if expected_token and expected_token in clean_path else clean_path
+                sys.stderr.write(f"[{mcp_server.name} HTTP] MCP method={method} path={log_path}\n")
                 sys.stderr.flush()
 
                 if method == "initialize" and not sid:
@@ -361,18 +411,18 @@ class MCPServer:
 
                 resp = mcp_server.handle_message(payload)
                 if resp is None:
-                    self.send_response(202)
-                    self._send_cors_headers()
-                    self.send_header("Content-Length", "0")
-                    for k, v in extra_headers.items():
-                        self.send_header(k, v)
-                    self.end_headers()
+                    self._send_empty(202, headers=extra_headers)
                     return
                 self._send_json(200, resp, headers=extra_headers)
 
         httpd = ThreadingHTTPServer((host, port), MCPHTTPHandler)
+        endpoint_hint = (
+            f"http://{host}:{port}/mcp/<auth-token> (or /mcp with Authorization: Bearer)"
+            if expected_token
+            else f"http://{host}:{port}/mcp"
+        )
         sys.stderr.write(
-            f"[{self.name}] Streamable HTTP MCP server listening on http://{host}:{port}/mcp\n"
+            f"[{self.name}] Streamable HTTP MCP server listening on {endpoint_hint}\n"
         )
         sys.stderr.flush()
         try:

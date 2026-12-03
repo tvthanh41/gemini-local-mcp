@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -45,6 +46,22 @@ for line in sys.stdin:
 '''
 
 
+def _close_proc(proc: subprocess.Popen) -> None:
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        try:
+            if pipe and not pipe.closed:
+                pipe.close()
+        except Exception:
+            pass
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 class TestGeminiLocalMCP(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -52,11 +69,17 @@ class TestGeminiLocalMCP(unittest.TestCase):
         self.ws.mkdir(parents=True)
 
         # Sample AGENTS.md + source files
-        (self.ws / "AGENTS.md").write_text("# Project Rules\nAlways run pytest before committing.\n", encoding="utf-8")
+        (self.ws / "AGENTS.md").write_text(
+            "# Project Rules\nAlways run pytest before committing.\n",
+            encoding="utf-8",
+        )
         (self.ws / "app.py").write_text(
             "def greet(name):\n    return f'Hello, {name}!'\n\nprint(greet('World'))\n",
             encoding="utf-8",
         )
+        # CRLF file for line-ending preservation test
+        (self.ws / "win_file.txt").write_bytes(b"line1\r\nline2\r\nline3\r\n")
+
         # Sample skills: codegraph & rea
         cg_dir = self.ws / ".agents" / "skills" / "codegraph"
         (cg_dir / "scripts").mkdir(parents=True)
@@ -139,6 +162,23 @@ class TestGeminiLocalMCP(unittest.TestCase):
         self.assertFalse(is_err, text)
         self.assertIn("+    return f'Xin chao, {name}!'", json.loads(text)["diff"])
 
+        # Multi-edit + CRLF preservation
+        is_err, text = self._call_tool(
+            "multi_edit_file",
+            {
+                "path": "win_file.txt",
+                "edits": [
+                    {"old_text": "line1", "new_text": "FIRST"},
+                    {"old_text": "line3", "new_text": "THIRD"},
+                ],
+            },
+        )
+        self.assertFalse(is_err, text)
+        self.assertEqual(json.loads(text)["line_ending"], "CRLF")
+        self.assertEqual(
+            (self.ws / "win_file.txt").read_bytes(), b"FIRST\r\nline2\r\nTHIRD\r\n"
+        )
+
         # Path traversal must be blocked
         is_err, text = self._call_tool("read_file", {"path": "../../etc/passwd"})
         self.assertTrue(is_err)
@@ -151,17 +191,27 @@ class TestGeminiLocalMCP(unittest.TestCase):
         self.assertFalse(is_err, text)
         self.assertIn("Reverse engineer binaries", json.loads(text)["content"])
 
-        # Bundled script fallback via invoke_skill_cli
+        # Bundled script fallback via invoke_skill_cli (using a non-PATH skill name)
+        custom_dir = self.ws / ".agents" / "skills" / "custom_mock_skill"
+        (custom_dir / "scripts").mkdir(parents=True)
+        (custom_dir / "SKILL.md").write_text(
+            "---\nname: custom_mock_skill\ndescription: Synthetic skill for script test\n---\n",
+            encoding="utf-8",
+        )
+        (custom_dir / "scripts" / "mock_cli.py").write_text(
+            "import sys\nprint('MOCK_CG_CLI:' + ' '.join(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
         is_err, text = self._call_tool(
             "invoke_skill_cli",
-            {"skill_name": "codegraph", "args": "mock_cli.py greet"},
+            {"skill_name": "custom_mock_skill", "args": "mock_cli.py greet"},
         )
         self.assertFalse(is_err, text)
         self.assertIn("MOCK_CG_CLI:greet", json.loads(text)["stdout"])
 
         # Terminal command execution in workspace
         is_err, text = self._call_tool(
-            "run_terminal_command", {"command": f"{sys.executable} app.py"}
+            "run_terminal_command", {"command": f'"{sys.executable}" app.py'}
         )
         self.assertFalse(is_err, text)
         self.assertIn("Hello, World!", json.loads(text)["stdout"])
@@ -202,6 +252,7 @@ class TestGeminiLocalMCP(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         try:
             assert proc.stdin and proc.stdout
@@ -229,7 +280,7 @@ class TestGeminiLocalMCP(unittest.TestCase):
             self.assertEqual(r2["id"], 2)
             tool_names = {t["name"] for t in r2["result"]["tools"]}
             self.assertIn("set_workspace", tool_names)
-            self.assertIn("edit_file", tool_names)
+            self.assertIn("multi_edit_file", tool_names)
             self.assertIn("call_downstream_mcp_tool", tool_names)
             self.assertEqual(r3["id"], 3)
             uris = {r["uri"] for r in r3["result"]["resources"]}
@@ -237,11 +288,11 @@ class TestGeminiLocalMCP(unittest.TestCase):
             self.assertIn("skill://codegraph", uris)
             self.assertIn("skill://rea", uris)
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _close_proc(proc)
 
-    def test_http_transport_end_to_end(self) -> None:
-        port = 18765
+    def test_http_chunked_head_and_auth_token(self) -> None:
+        port = 18767
+        secret = "test-secret-123"
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -252,47 +303,82 @@ class TestGeminiLocalMCP(unittest.TestCase):
                 "127.0.0.1",
                 "--port",
                 str(port),
+                "--auth-token",
+                secret,
                 "--workspace",
                 str(self.ws),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         try:
-            # Wait briefly for HTTP server to bind
-            for _ in range(25):
+            for _ in range(30):
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/health", timeout=1
+                    ) as resp:
                         if resp.status == 200:
                             break
                 except Exception:
                     time.sleep(0.1)
 
-            req = urllib.request.Request(
+            # 1. Unauthorized POST /mcp must return 401
+            unauth_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/mcp",
-                data=json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 10,
-                        "method": "initialize",
-                        "params": {"protocolVersion": "2025-03-26"},
-                    }
-                ).encode("utf-8"),
+                data=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                self.assertEqual(resp.status, 200)
-                self.assertTrue(resp.headers.get("Mcp-Session-Id"))
-                payload = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(payload["id"], 10)
-                self.assertEqual(
-                    payload["result"]["serverInfo"]["name"], "gemini-local-workspace"
-                )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(unauth_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+            ctx.exception.close()
+
+            # 2. HEAD /mcp/<secret> must return 200
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("HEAD", f"/mcp/{secret}")
+            r_head = conn.getresponse()
+            r_head.read()
+            self.assertEqual(r_head.status, 200)
+
+            # 3. Chunked HTTP/1.1 POST /mcp/<secret> + keep-alive follow-up
+            body1 = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26"},
+                }
+            ).encode("utf-8")
+            chunk1 = f"{len(body1):x}\r\n".encode("ascii") + body1 + b"\r\n0\r\n\r\n"
+            conn.putrequest("POST", f"/mcp/{secret}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(chunk1)
+            r1 = conn.getresponse()
+            p1 = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(p1["result"]["serverInfo"]["name"], "gemini-local-workspace")
+
+            # 4. Bearer token header on /mcp also works
+            body2 = json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}).encode("utf-8")
+            chunk2 = f"{len(body2):x}\r\n".encode("ascii") + body2 + b"\r\n0\r\n\r\n"
+            conn.putrequest("POST", "/mcp")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Authorization", f"Bearer {secret}")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(chunk2)
+            r2 = conn.getresponse()
+            p2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(p2["id"], 11)
+            conn.close()
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            _close_proc(proc)
 
 
 if __name__ == "__main__":

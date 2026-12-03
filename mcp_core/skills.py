@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +90,13 @@ def _parse_frontmatter(markdown_text: str) -> tuple[dict[str, str], str]:
         return {}, markdown_text
     body = "\n".join(lines[end_idx + 1 :]).strip()
     return meta, body
+
+
+def _wrap_windows_cmd(cmd_list: list[str]) -> list[str]:
+    """Wrap .cmd/.bat binaries via cmd.exe /c on Windows for reliable execution."""
+    if os.name == "nt" and cmd_list and cmd_list[0].lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/c", *cmd_list]
+    return cmd_list
 
 
 class SkillManager:
@@ -235,6 +243,7 @@ class SkillManager:
         timeout_seconds: int = 120,
         env_overrides: dict[str, str] | None = None,
         workspace_path: str | None = None,
+        shell: str = "auto",
     ) -> dict[str, Any]:
         if not command or not command.strip():
             raise WorkspaceError("Command cannot be empty.")
@@ -253,23 +262,50 @@ class SkillManager:
 
         timeout_seconds = max(1, min(int(timeout_seconds), 600))
         env = os.environ.copy()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
         if env_overrides:
             env.update({str(k): str(v) for k, v in env_overrides.items()})
 
+        shell_mode = (shell or "auto").strip().lower()
+        run_args: str | list[str]
+        use_shell = True
+
+        if shell_mode == "powershell":
+            ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+            utf8_prefix = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            run_args = [ps_bin, "-NoProfile", "-Command", utf8_prefix + command]
+            use_shell = False
+        elif shell_mode == "bash":
+            bash_bin = shutil.which("bash")
+            if not bash_bin:
+                raise WorkspaceError("Requested shell 'bash' was not found in PATH.")
+            run_args = [bash_bin, "-lc", command]
+            use_shell = False
+        elif shell_mode == "cmd" and os.name == "nt":
+            run_args = ["cmd.exe", "/d", "/c", command]
+            use_shell = False
+        else:
+            run_args = command
+            use_shell = True
+
         try:
             proc = subprocess.run(
-                command,
-                shell=True,
+                run_args,
+                shell=use_shell,
                 cwd=str(run_dir),
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_seconds,
                 check=False,
             )
             return {
                 "workspace": str(ws),
                 "cwd": str(run_dir),
+                "shell": shell_mode,
                 "command": command,
                 "exit_code": proc.returncode,
                 "stdout": proc.stdout[-20000:],
@@ -277,12 +313,18 @@ class SkillManager:
                 "timed_out": False,
             }
         except subprocess.TimeoutExpired as exc:
+            out_str = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
             return {
                 "workspace": str(ws),
                 "cwd": str(run_dir),
+                "shell": shell_mode,
                 "command": command,
                 "exit_code": -1,
-                "stdout": (exc.stdout or "")[-10000:] if isinstance(exc.stdout, str) else "",
+                "stdout": out_str[-10000:],
                 "stderr": f"Command timed out after {timeout_seconds}s.",
                 "timed_out": True,
             }
@@ -306,7 +348,7 @@ class SkillManager:
         cmd_list: list[str] | None = None
 
         if resolved_bin:
-            cmd_list = [resolved_bin, *arg_list]
+            cmd_list = _wrap_windows_cmd([resolved_bin, *arg_list])
         else:
             # Fallback: look for a bundled script inside the skill folder.
             try:
@@ -317,13 +359,15 @@ class SkillManager:
                     script_candidate = scripts_dir / arg_list[0]
                     if script_candidate.exists() and script_candidate.is_file():
                         if script_candidate.suffix == ".py":
-                            cmd_list = ["python3", str(script_candidate), *arg_list[1:]]
+                            cmd_list = [sys.executable, str(script_candidate), *arg_list[1:]]
                         elif script_candidate.suffix in (".sh", ".bash"):
                             cmd_list = ["bash", str(script_candidate), *arg_list[1:]]
                         elif script_candidate.suffix in (".js", ".mjs"):
                             cmd_list = ["node", str(script_candidate), *arg_list[1:]]
                         else:
-                            cmd_list = [str(script_candidate), *arg_list[1:]]
+                            cmd_list = _wrap_windows_cmd(
+                                [str(script_candidate), *arg_list[1:]]
+                            )
             except WorkspaceError:
                 pass
 
@@ -335,11 +379,17 @@ class SkillManager:
             )
 
         timeout_seconds = max(1, min(int(timeout_seconds), 600))
+        env = os.environ.copy()
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env.setdefault("PYTHONUTF8", "1")
         proc = subprocess.run(
             cmd_list,
             cwd=str(ws),
+            env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_seconds,
             check=False,
         )

@@ -13,6 +13,7 @@ from typing import Any
 
 DEFAULT_IGNORE_DIRS = {
     ".git",
+    ".codegraph",
     "node_modules",
     "__pycache__",
     ".venv",
@@ -29,9 +30,28 @@ DEFAULT_IGNORE_DIRS = {
     ".vscode",
 }
 
+DEFAULT_IGNORE_FILES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+}
+
 
 class WorkspaceError(ValueError):
     """Raised when a workspace or file path operation is invalid or disallowed."""
+
+
+def _detect_newline(raw_text: str) -> str:
+    """Detect whether a text file primarily uses CRLF or LF line endings."""
+    crlf_count = raw_text.count("\r\n")
+    lf_only_count = raw_text.count("\n") - crlf_count
+    return "\r\n" if crlf_count > lf_only_count else "\n"
+
+
+def _normalize_to_newline(text: str, newline: str) -> str:
+    """Normalize any line endings in text to the target newline style."""
+    normalized = text.replace("\r\n", "\n")
+    return normalized.replace("\n", "\r\n") if newline == "\r\n" else normalized
 
 
 class WorkspaceManager:
@@ -224,13 +244,19 @@ class WorkspaceManager:
             target.parent.mkdir(parents=True, exist_ok=True)
 
         existed = target.exists()
-        old_content = target.read_text(encoding="utf-8", errors="replace") if existed else ""
-        target.write_text(content, encoding="utf-8")
+        old_raw = ""
+        newline = "\n"
+        if existed:
+            old_raw = target.read_bytes().decode("utf-8", errors="replace")
+            newline = _detect_newline(old_raw)
+
+        final_content = _normalize_to_newline(content, newline) if existed else content
+        target.write_bytes(final_content.encode("utf-8"))
 
         diff_lines = list(
             difflib.unified_diff(
-                old_content.splitlines(keepends=True),
-                content.splitlines(keepends=True),
+                old_raw.replace("\r\n", "\n").splitlines(keepends=True),
+                final_content.replace("\r\n", "\n").splitlines(keepends=True),
                 fromfile=f"a/{target.relative_to(ws)}",
                 tofile=f"b/{target.relative_to(ws)}",
                 n=3,
@@ -241,7 +267,7 @@ class WorkspaceManager:
             "workspace": str(ws),
             "path": str(target.relative_to(ws)),
             "action": "updated" if existed else "created",
-            "bytes_written": len(content.encode("utf-8")),
+            "bytes_written": len(final_content.encode("utf-8")),
             "diff": diff_text,
         }
 
@@ -259,8 +285,13 @@ class WorkspaceManager:
         if not old_text:
             raise WorkspaceError("'old_text' cannot be empty.")
 
-        original = target.read_text(encoding="utf-8")
-        occurrences = original.count(old_text)
+        raw_original = target.read_bytes().decode("utf-8")
+        newline = _detect_newline(raw_original)
+        norm_original = raw_original.replace("\r\n", "\n")
+        norm_old = old_text.replace("\r\n", "\n")
+        norm_new = new_text.replace("\r\n", "\n")
+
+        occurrences = norm_original.count(norm_old)
         if occurrences == 0:
             raise WorkspaceError(
                 f"'old_text' not found in '{target.relative_to(ws)}'. "
@@ -272,17 +303,18 @@ class WorkspaceManager:
                 "Provide more surrounding context or set replace_all=true."
             )
 
-        updated = (
-            original.replace(old_text, new_text)
+        norm_updated = (
+            norm_original.replace(norm_old, norm_new)
             if replace_all
-            else original.replace(old_text, new_text, 1)
+            else norm_original.replace(norm_old, norm_new, 1)
         )
-        target.write_text(updated, encoding="utf-8")
+        final_updated = _normalize_to_newline(norm_updated, newline)
+        target.write_bytes(final_updated.encode("utf-8"))
 
         diff_lines = list(
             difflib.unified_diff(
-                original.splitlines(keepends=True),
-                updated.splitlines(keepends=True),
+                norm_original.splitlines(keepends=True),
+                norm_updated.splitlines(keepends=True),
                 fromfile=f"a/{target.relative_to(ws)}",
                 tofile=f"b/{target.relative_to(ws)}",
                 n=3,
@@ -292,7 +324,78 @@ class WorkspaceManager:
             "workspace": str(ws),
             "path": str(target.relative_to(ws)),
             "replacements": occurrences if replace_all else 1,
+            "line_ending": "CRLF" if newline == "\r\n" else "LF",
             "diff": "".join(diff_lines[:200]),
+        }
+
+    def multi_edit_file(
+        self,
+        path: str,
+        edits: list[dict[str, Any]],
+        workspace_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply multiple sequential exact search-and-replace edits to one file atomically."""
+        ws, target = self.resolve_file_path(path, workspace_path)
+        if not target.exists() or not target.is_file():
+            raise WorkspaceError(f"File not found: '{target}'")
+        if not isinstance(edits, list) or not edits:
+            raise WorkspaceError("'edits' must be a non-empty list of {old_text, new_text} objects.")
+
+        raw_original = target.read_bytes().decode("utf-8")
+        newline = _detect_newline(raw_original)
+        norm_original = raw_original.replace("\r\n", "\n")
+        working = norm_original
+        total_replacements = 0
+
+        for idx, item in enumerate(edits, start=1):
+            if not isinstance(item, dict):
+                raise WorkspaceError(f"Edit #{idx} must be an object with 'old_text' and 'new_text'.")
+            old_text = item.get("old_text")
+            new_text = item.get("new_text")
+            replace_all = bool(item.get("replace_all", False))
+            if not isinstance(old_text, str) or not old_text:
+                raise WorkspaceError(f"Edit #{idx}: 'old_text' must be a non-empty string.")
+            if not isinstance(new_text, str):
+                raise WorkspaceError(f"Edit #{idx}: 'new_text' must be a string.")
+
+            norm_old = old_text.replace("\r\n", "\n")
+            norm_new = new_text.replace("\r\n", "\n")
+            occurrences = working.count(norm_old)
+            if occurrences == 0:
+                raise WorkspaceError(
+                    f"Edit #{idx}: 'old_text' not found in '{target.relative_to(ws)}'. No changes were written."
+                )
+            if occurrences > 1 and not replace_all:
+                raise WorkspaceError(
+                    f"Edit #{idx}: 'old_text' matched {occurrences} times. "
+                    "Provide more context or set replace_all=true. No changes were written."
+                )
+            working = (
+                working.replace(norm_old, norm_new)
+                if replace_all
+                else working.replace(norm_old, norm_new, 1)
+            )
+            total_replacements += occurrences if replace_all else 1
+
+        final_updated = _normalize_to_newline(working, newline)
+        target.write_bytes(final_updated.encode("utf-8"))
+
+        diff_lines = list(
+            difflib.unified_diff(
+                norm_original.splitlines(keepends=True),
+                working.splitlines(keepends=True),
+                fromfile=f"a/{target.relative_to(ws)}",
+                tofile=f"b/{target.relative_to(ws)}",
+                n=3,
+            )
+        )
+        return {
+            "workspace": str(ws),
+            "path": str(target.relative_to(ws)),
+            "edits_applied": len(edits),
+            "total_replacements": total_replacements,
+            "line_ending": "CRLF" if newline == "\r\n" else "LF",
+            "diff": "".join(diff_lines[:250]),
         }
 
     def delete_file(
@@ -351,12 +454,16 @@ class WorkspaceManager:
             cmd.extend(["--glob", file_glob])
         for ignored in sorted(DEFAULT_IGNORE_DIRS):
             cmd.extend(["--glob", f"!{ignored}/**"])
+        for ignored_file in sorted(DEFAULT_IGNORE_FILES):
+            cmd.extend(["--glob", f"!{ignored_file}"])
         cmd.extend(["--", query, str(target)])
 
         proc = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -367,7 +474,7 @@ class WorkspaceManager:
                 continue
             file_str, line_no, text = parts
             try:
-                rel = str(Path(file_str).resolve().relative_to(ws))
+                rel = Path(file_str).resolve().relative_to(ws).as_posix()
             except ValueError:
                 rel = file_str
             matches.append(
@@ -403,6 +510,8 @@ class WorkspaceManager:
             for root, dirs, filenames in os.walk(target):
                 dirs[:] = [d for d in dirs if d not in DEFAULT_IGNORE_DIRS]
                 for fname in filenames:
+                    if fname in DEFAULT_IGNORE_FILES:
+                        continue
                     if file_glob and not fnmatch.fnmatch(fname, file_glob):
                         continue
                     files.append(Path(root) / fname)
@@ -417,7 +526,7 @@ class WorkspaceManager:
                 text = raw.decode("utf-8", errors="replace")
             except OSError:
                 continue
-            rel = str(file_path.resolve().relative_to(ws))
+            rel = file_path.resolve().relative_to(ws).as_posix()
             for idx, line in enumerate(text.splitlines(), start=1):
                 hit = bool(pattern.search(line)) if pattern else (query in line)
                 if hit:

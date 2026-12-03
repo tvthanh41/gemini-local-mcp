@@ -27,6 +27,14 @@ class DownstreamMCPError(RuntimeError):
     """Raised when communicating with a downstream stdio MCP server fails."""
 
 
+def _build_popen_cmd(command: str, args: list[str]) -> list[str]:
+    """Resolve executable and wrap .cmd/.bat scripts via cmd.exe on Windows."""
+    resolved = shutil.which(command) or command
+    if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/c", resolved, *args]
+    return [resolved, *args]
+
+
 class DownstreamStdioSession:
     """Manages a persistent JSON-RPC 2.0 stdio session with a downstream MCP server (Windows/macOS/Linux)."""
 
@@ -48,17 +56,21 @@ class DownstreamStdioSession:
         self._stdout_queue: queue.Queue[str | None] = queue.Queue()
 
         merged_env = os.environ.copy()
+        merged_env.setdefault("PYTHONIOENCODING", "utf-8")
         if env:
             merged_env.update({str(k): str(v) for k, v in env.items()})
 
+        popen_cmd = _build_popen_cmd(command, args)
         self.proc = subprocess.Popen(
-            [command, *args],
+            popen_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=cwd,
             env=merged_env,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
         self._reader_thread = threading.Thread(target=self._pump_stdout, daemon=True)
@@ -69,6 +81,8 @@ class DownstreamStdioSession:
         try:
             for line in self.proc.stdout:
                 self._stdout_queue.put(line)
+        except Exception:
+            pass
         finally:
             self._stdout_queue.put(None)
 
@@ -161,7 +175,7 @@ class DownstreamStdioSession:
 
     def close(self) -> None:
         try:
-            if self.proc.stdin:
+            if self.proc.stdin and not self.proc.stdin.closed:
                 self.proc.stdin.close()
         except Exception:
             pass
@@ -171,6 +185,16 @@ class DownstreamStdioSession:
                 self.proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        for pipe in (self.proc.stdout, self.proc.stderr):
+            try:
+                if pipe and not pipe.closed:
+                    pipe.close()
+            except Exception:
+                pass
 
 
 class MCPBridgeManager:
