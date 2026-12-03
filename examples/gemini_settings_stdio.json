@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "local-workspace": {
+      "command": "python3",
+      "args": [
+        "/ABSOLUTE/PATH/TO/gemini-local-mcp/server.py"
+      ],
+      "env": {
+        "MCP_ALLOWED_ROOTS": "/Users/your-user/Projects"
+      },
+      "timeout": 120000
+    }
+  }
+}
