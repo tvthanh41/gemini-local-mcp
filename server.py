@@ -13,18 +13,23 @@ from __future__ import annotations
 import argparse
 import atexit
 import os
+from pathlib import Path
 from typing import Any
 
 from mcp_core import __version__
 from mcp_core.mcp_bridge import MCPBridgeManager
+from mcp_core.monitor import ActivityMonitor
 from mcp_core.protocol import MCPServer
 from mcp_core.skills import SkillManager
 from mcp_core.workspace import WorkspaceManager
+
+DEFAULT_DB_PATH = str(Path(__file__).resolve().parent / "data" / "activity_monitor.db")
 
 
 def build_server(
     initial_workspace: str | None = None,
     allowed_roots: list[str] | None = None,
+    db_path: str | None = None,
 ) -> tuple[MCPServer, WorkspaceManager, SkillManager, MCPBridgeManager]:
     workspace = WorkspaceManager(
         initial_workspace=initial_workspace,
@@ -32,9 +37,13 @@ def build_server(
     )
     skills = SkillManager(workspace)
     bridge = MCPBridgeManager(workspace)
+    monitor = ActivityMonitor(db_path=db_path)
     atexit.register(bridge.close_sessions)
+    atexit.register(monitor.close)
 
-    server = MCPServer(name="gemini-local-workspace", version=__version__)
+    server = MCPServer(
+        name="gemini-local-workspace", version=__version__, monitor=monitor
+    )
     server.monitor.set_status_provider(
         lambda: {
             "active_workspace": str(workspace.active_workspace)
@@ -609,6 +618,11 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("MCP_ALLOWED_ROOTS", ""),
         help="Optional comma-separated list of allowed root directories for security.",
     )
+    parser.add_argument(
+        "--db-path",
+        default=os.environ.get("MCP_DB_PATH", DEFAULT_DB_PATH),
+        help="SQLite file path for persisting dashboard activity logs (use ':memory:' to disable persistence).",
+    )
     return parser.parse_args()
 
 
@@ -618,6 +632,7 @@ def main() -> None:
     server, _, _, _ = build_server(
         initial_workspace=args.workspace,
         allowed_roots=allowed or None,
+        db_path=args.db_path,
     )
     if args.transport == "http":
         server.run_http(

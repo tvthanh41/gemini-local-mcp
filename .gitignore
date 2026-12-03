@@ -7,6 +7,10 @@ venv/
 .mypy_cache/
 .ruff_cache/
 .codegraph/
+data/
+*.db
+*.db-wal
+*.db-shm
 *.log
 .DS_Store
 Thumbs.db

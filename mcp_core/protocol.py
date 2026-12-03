@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
+from urllib.parse import parse_qs, urlsplit
 
 from .dashboard_html import DASHBOARD_HTML
 from .monitor import ActivityMonitor, format_sse
@@ -424,7 +425,26 @@ class MCPServer:
                     if not self._is_local_request():
                         self._send_json(403, {"error": "Monitor API is only accessible from localhost."})
                         return
-                    self._send_json(200, mcp_server.monitor.snapshot())
+                    qs = parse_qs(urlsplit(self.path).query)
+                    try:
+                        page = int(qs.get("page", ["1"])[0])
+                    except ValueError:
+                        page = 1
+                    try:
+                        page_size = int(qs.get("page_size", ["25"])[0])
+                    except ValueError:
+                        page_size = 25
+                    category = qs.get("category", ["ALL"])[0]
+                    query = qs.get("q", [""])[0]
+                    self._send_json(
+                        200,
+                        mcp_server.monitor.query_events(
+                            page=page,
+                            page_size=page_size,
+                            category=category,
+                            query=query,
+                        ),
+                    )
                     return
                 if clean_path == "/api/events/stream":
                     if not self._is_local_request():

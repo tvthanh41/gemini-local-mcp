@@ -382,11 +382,15 @@ class TestGeminiLocalMCP(unittest.TestCase):
                 self.assertEqual(d_resp.status, 200)
                 self.assertIn("Activity Monitor", d_resp.read().decode("utf-8"))
 
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as e_resp:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/events?page=1&page_size=2", timeout=5
+            ) as e_resp:
                 self.assertEqual(e_resp.status, 200)
                 ev_data = json.loads(e_resp.read().decode("utf-8"))
                 self.assertIn("events", ev_data)
                 self.assertIn("counts", ev_data)
+                self.assertIn("pagination", ev_data)
+                self.assertEqual(ev_data["pagination"]["page_size"], 2)
 
             proxied_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/dashboard",
@@ -400,6 +404,39 @@ class TestGeminiLocalMCP(unittest.TestCase):
             conn.close()
         finally:
             _close_proc(proc)
+
+    def test_monitor_sqlite_persistence_and_pagination(self) -> None:
+        from mcp_core.monitor import ActivityMonitor
+
+        db_file = Path(self.tmpdir.name) / "audit_test.db"
+        mon1 = ActivityMonitor(db_path=db_file)
+        try:
+            for i in range(5):
+                ev_id, t0 = mon1.start_tool("read_file", {"path": f"file_{i}.py"})
+                mon1.finish_tool(ev_id, t0, output={"total_lines": 10, "start_line": 1, "end_line": 10})
+            ev_id, t0 = mon1.start_tool("edit_file", {"path": "app.py", "old_text": "a", "new_text": "b"})
+            mon1.finish_tool(ev_id, t0, output={"replacements": 1, "diff": "-a\n+b\n"})
+        finally:
+            mon1.close()
+
+        # Re-open SQLite DB to verify persistence across restarts + pagination & filtering
+        mon2 = ActivityMonitor(db_path=db_file)
+        try:
+            p1 = mon2.query_events(page=1, page_size=2)
+            self.assertEqual(p1["pagination"]["total_items"], 6)
+            self.assertEqual(p1["pagination"]["total_pages"], 3)
+            self.assertEqual(len(p1["events"]), 2)
+            self.assertEqual(p1["events"][0]["tool"], "edit_file")
+
+            p2 = mon2.query_events(page=2, page_size=2)
+            self.assertEqual(len(p2["events"]), 2)
+            self.assertEqual(p2["events"][0]["target"], "file_3.py")
+
+            filtered = mon2.query_events(page=1, page_size=10, category="WRITE", query="app.py")
+            self.assertEqual(filtered["pagination"]["total_items"], 1)
+            self.assertIn("+b", filtered["events"][0]["diff"])
+        finally:
+            mon2.close()
 
 
 if __name__ == "__main__":
