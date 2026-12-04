@@ -262,7 +262,7 @@ class SkillManager:
                     f"Blocked potentially destructive command: '{command}'"
                 )
 
-        ws = self.workspace.resolve_workspace(workspace_path)
+        ws = self.workspace.require_workspace_initialized(workspace_path)
         if cwd:
             _, run_dir = self.workspace.resolve_file_path(cwd, str(ws))
         else:
@@ -347,7 +347,7 @@ class SkillManager:
         timeout_seconds: int = 120,
     ) -> dict[str, Any]:
         """Run a skill's CLI binary (e.g., codegraph, rea) or bundled script via terminal."""
-        ws = self.workspace.resolve_workspace(workspace_path)
+        ws = self.workspace.require_workspace_initialized(workspace_path)
         needle = skill_name.strip().lower()
         hint = KNOWN_SKILL_HINTS.get(needle)
         binary = hint["cli_binary"] if hint else needle

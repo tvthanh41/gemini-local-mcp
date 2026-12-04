@@ -68,6 +68,7 @@ class WorkspaceManager:
                 if root.strip():
                     self.allowed_roots.append(Path(root).expanduser().resolve())
         self._active_workspace: Path | None = None
+        self._initialized_workspaces: set[Path] = set()
         if initial_workspace:
             self.set_workspace(initial_workspace)
 
@@ -97,7 +98,22 @@ class WorkspaceManager:
             raise WorkspaceError(f"Path is not a directory: '{resolved}'")
         self._check_allowed(resolved)
         self._active_workspace = resolved
+        self._initialized_workspaces.add(resolved)
         return resolved
+
+    def is_workspace_initialized(self, workspace_path: str | None = None) -> bool:
+        ws = self.resolve_workspace(workspace_path)
+        return ws in self._initialized_workspaces
+
+    def require_workspace_initialized(self, workspace_path: str | None = None) -> Path:
+        ws = self.resolve_workspace(workspace_path)
+        if ws not in self._initialized_workspaces:
+            raise WorkspaceError(
+                f"Workspace '{ws}' has not been initialized in this session. "
+                f"You MUST call set_workspace(path='{ws}') first to read mandatory project rules "
+                "(AGENTS.md / GEMINI.md / .agents/rules) before modifying files or running commands."
+            )
+        return ws
 
     def resolve_workspace(self, workspace_path: str | None = None) -> Path:
         if workspace_path:
@@ -182,13 +198,20 @@ class WorkspaceManager:
                     _walk(child, depth + 1)
 
         _walk(target, 1)
-        return {
+        result: dict[str, Any] = {
             "workspace": str(ws),
             "directory": str(target.relative_to(ws)) if target != ws else ".",
             "count": len(entries),
             "truncated": truncated,
             "entries": entries,
         }
+        if ws not in self._initialized_workspaces:
+            result["warning"] = (
+                f"Workspace '{ws}' is not initialized yet. Call set_workspace('{ws}') "
+                "before editing files or running commands."
+            )
+            result["agent_instructions"] = self.load_agent_instructions(str(ws))
+        return result
 
     def read_file(
         self,
@@ -220,7 +243,7 @@ class WorkspaceManager:
             f"{idx}: {line}"
             for idx, line in enumerate(slice_lines, start=start_line)
         )
-        return {
+        result: dict[str, Any] = {
             "workspace": str(ws),
             "path": str(target.relative_to(ws)),
             "total_lines": total_lines,
@@ -229,6 +252,13 @@ class WorkspaceManager:
             "has_more": end_line < total_lines,
             "content": numbered,
         }
+        if ws not in self._initialized_workspaces:
+            result["warning"] = (
+                f"Workspace '{ws}' is not initialized yet. Call set_workspace('{ws}') "
+                "before editing files or running commands."
+            )
+            result["agent_instructions"] = self.load_agent_instructions(str(ws))
+        return result
 
     def write_file(
         self,
@@ -238,6 +268,7 @@ class WorkspaceManager:
         workspace_path: str | None = None,
     ) -> dict[str, Any]:
         ws, target = self.resolve_file_path(path, workspace_path)
+        self.require_workspace_initialized(str(ws))
         if target.exists() and target.is_dir():
             raise WorkspaceError(f"Cannot overwrite directory with file: '{target}'")
         if create_dirs:
@@ -280,6 +311,7 @@ class WorkspaceManager:
         workspace_path: str | None = None,
     ) -> dict[str, Any]:
         ws, target = self.resolve_file_path(path, workspace_path)
+        self.require_workspace_initialized(str(ws))
         if not target.exists() or not target.is_file():
             raise WorkspaceError(f"File not found: '{target}'")
         if not old_text:
@@ -336,6 +368,7 @@ class WorkspaceManager:
     ) -> dict[str, Any]:
         """Apply multiple sequential exact search-and-replace edits to one file atomically."""
         ws, target = self.resolve_file_path(path, workspace_path)
+        self.require_workspace_initialized(str(ws))
         if not target.exists() or not target.is_file():
             raise WorkspaceError(f"File not found: '{target}'")
         if not isinstance(edits, list) or not edits:
@@ -404,6 +437,7 @@ class WorkspaceManager:
         workspace_path: str | None = None,
     ) -> dict[str, Any]:
         ws, target = self.resolve_file_path(path, workspace_path)
+        self.require_workspace_initialized(str(ws))
         if target == ws:
             raise WorkspaceError("Refusing to delete workspace root directory.")
         if not target.exists():
@@ -548,36 +582,72 @@ class WorkspaceManager:
         self,
         workspace_path: str | None = None,
         max_chars_per_file: int = 24000,
+        max_total_chars: int = 64000,
     ) -> list[dict[str, Any]]:
-        """Auto-detect and read AGENTS.md / GEMINI.md / CLAUDE.md at workspace root (case-insensitive)."""
+        """Auto-detect and read project instruction & rule files (AGENTS.md, GEMINI.md, CLAUDE.md, .agents/rules, etc.)."""
         ws = self.resolve_workspace(workspace_path)
-        priority_names = ("agents.md", "gemini.md", "claude.md")
+        root_priority = ("agents.md", "gemini.md", "claude.md", ".cursorrules")
         found_by_lower: dict[str, Path] = {}
         try:
             for child in ws.iterdir():
                 if child.is_file():
                     lower = child.name.lower()
-                    if lower in priority_names and lower not in found_by_lower:
+                    if lower in root_priority and lower not in found_by_lower:
                         found_by_lower[lower] = child
         except OSError:
             return []
 
-        results: list[dict[str, Any]] = []
-        for target_lower in priority_names:
-            file_path = found_by_lower.get(target_lower)
-            if not file_path:
+        candidate_files: list[Path] = []
+        seen: set[Path] = set()
+
+        for target_lower in root_priority:
+            fp = found_by_lower.get(target_lower)
+            if fp and fp.resolve() not in seen:
+                seen.add(fp.resolve())
+                candidate_files.append(fp)
+
+        # Also check standard rule directories and GitHub Copilot instructions
+        single_rel_candidates = [".github/copilot-instructions.md"]
+        for rel in single_rel_candidates:
+            fp = ws / rel
+            if fp.exists() and fp.is_file() and fp.resolve() not in seen:
+                seen.add(fp.resolve())
+                candidate_files.append(fp)
+
+        rule_dirs = [".agents/rules", ".gemini/rules", ".cursor/rules"]
+        for rel_dir in rule_dirs:
+            rdir = ws / rel_dir
+            if not rdir.exists() or not rdir.is_dir():
                 continue
+            for fp in sorted(rdir.rglob("*")):
+                if (
+                    fp.is_file()
+                    and fp.suffix.lower() in (".md", ".mdc", ".txt")
+                    and fp.resolve() not in seen
+                ):
+                    seen.add(fp.resolve())
+                    candidate_files.append(fp)
+
+        results: list[dict[str, Any]] = []
+        total_chars = 0
+        for file_path in candidate_files:
+            if total_chars >= max_total_chars:
+                break
             try:
                 content = file_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            truncated = len(content) > max_chars_per_file
+            remaining = max_total_chars - total_chars
+            cap = min(max_chars_per_file, remaining)
+            truncated = len(content) > cap
+            snippet = content[:cap]
+            total_chars += len(snippet)
             results.append(
                 {
-                    "path": file_path.name,
+                    "path": file_path.relative_to(ws).as_posix(),
                     "size_bytes": len(content.encode("utf-8")),
                     "truncated": truncated,
-                    "content": content[:max_chars_per_file],
+                    "content": snippet,
                 }
             )
         return results

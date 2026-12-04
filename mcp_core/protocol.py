@@ -35,10 +35,12 @@ class MCPServer:
         name: str,
         version: str = "1.0.0",
         monitor: ActivityMonitor | None = None,
+        instructions: str | None = None,
     ) -> None:
         self.name = name
         self.version = version
         self.monitor = monitor or ActivityMonitor()
+        self.instructions = instructions
         self._tools: dict[str, ToolDef] = {}
         self._resource_lister: Callable[[], list[dict[str, Any]]] | None = None
         self._resource_reader: Callable[[str], str] | None = None
@@ -84,18 +86,18 @@ class MCPServer:
         try:
             if method == "initialize":
                 client_version = params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSION
-                return self._result(
-                    req_id,
-                    {
-                        "protocolVersion": client_version,
-                        "capabilities": {
-                            "tools": {"listChanged": False},
-                            "resources": {"subscribe": False, "listChanged": False},
-                            "prompts": {"listChanged": False},
-                        },
-                        "serverInfo": {"name": self.name, "version": self.version},
+                init_payload: dict[str, Any] = {
+                    "protocolVersion": client_version,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
                     },
-                )
+                    "serverInfo": {"name": self.name, "version": self.version},
+                }
+                if self.instructions:
+                    init_payload["instructions"] = self.instructions
+                return self._result(req_id, init_payload)
 
             if method == "ping":
                 return self._result(req_id, {})

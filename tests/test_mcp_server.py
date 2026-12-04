@@ -438,6 +438,57 @@ class TestGeminiLocalMCP(unittest.TestCase):
         finally:
             mon2.close()
 
+    def test_workspace_gate_and_rule_discovery(self) -> None:
+        # Add nested rule files (.agents/rules and .gemini/rules)
+        agents_rules = self.ws / ".agents" / "rules"
+        agents_rules.mkdir(parents=True)
+        (agents_rules / "coding.md").write_text("Use strict typing.\n", encoding="utf-8")
+        gemini_rules = self.ws / ".gemini" / "rules"
+        gemini_rules.mkdir(parents=True)
+        (gemini_rules / "style.md").write_text("Keep diffs minimal.\n", encoding="utf-8")
+
+        # 1. initialize returns protocol-level instructions
+        init_resp = self.server.handle_message(
+            {"jsonrpc": "2.0", "id": 99, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        )
+        assert init_resp is not None
+        self.assertIn("set_workspace", init_resp["result"].get("instructions", ""))
+
+        # 2. Mutating/exec tools MUST fail before set_workspace is called
+        is_err, text = self._call_tool(
+            "edit_file",
+            {"path": "app.py", "old_text": "Hello", "new_text": "Hi", "workspace_path": str(self.ws)},
+        )
+        self.assertTrue(is_err)
+        self.assertIn("MUST call set_workspace", text)
+
+        is_err, text = self._call_tool(
+            "run_terminal_command",
+            {"command": "echo hi", "workspace_path": str(self.ws)},
+        )
+        self.assertTrue(is_err)
+        self.assertIn("MUST call set_workspace", text)
+
+        # 3. Uninitialized read_file auto-attaches agent_instructions + warning
+        is_err, text = self._call_tool(
+            "read_file", {"path": "app.py", "workspace_path": str(self.ws)}
+        )
+        self.assertFalse(is_err, text)
+        read_data = json.loads(text)
+        self.assertIn("warning", read_data)
+        rule_paths = [d["path"] for d in read_data["agent_instructions"]]
+        self.assertIn("AGENTS.md", rule_paths)
+        self.assertIn(".agents/rules/coding.md", rule_paths)
+        self.assertIn(".gemini/rules/style.md", rule_paths)
+
+        # 4. After set_workspace, edit_file succeeds
+        is_err, text = self._call_tool("set_workspace", {"path": str(self.ws)})
+        self.assertFalse(is_err, text)
+        is_err, text = self._call_tool(
+            "edit_file", {"path": "app.py", "old_text": "Hello", "new_text": "Hi"}
+        )
+        self.assertFalse(is_err, text)
+
 
 if __name__ == "__main__":
     unittest.main()

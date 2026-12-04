@@ -26,6 +26,16 @@ from mcp_core.workspace import WorkspaceManager
 DEFAULT_DB_PATH = str(Path(__file__).resolve().parent / "data" / "activity_monitor.db")
 
 
+SERVER_INSTRUCTIONS = (
+    "MANDATORY WORKFLOW: Before starting any task in a local project directory, you MUST call "
+    "set_workspace(path=...) first. Read ALL project instructions returned in 'agent_instructions' "
+    "(including AGENTS.md, GEMINI.md, CLAUDE.md, .agents/rules/*, .gemini/rules/*, .cursor/rules/*) "
+    "and follow every rule strictly (such as presenting a plan and waiting for explicit user approval "
+    "before editing files or running mutating commands). All write/edit/terminal tools are blocked "
+    "until set_workspace has been called for that workspace."
+)
+
+
 def build_server(
     initial_workspace: str | None = None,
     allowed_roots: list[str] | None = None,
@@ -42,7 +52,10 @@ def build_server(
     atexit.register(monitor.close)
 
     server = MCPServer(
-        name="gemini-local-workspace", version=__version__, monitor=monitor
+        name="gemini-local-workspace",
+        version=__version__,
+        monitor=monitor,
+        instructions=SERVER_INSTRUCTIONS,
     )
     server.monitor.set_status_provider(
         lambda: {
